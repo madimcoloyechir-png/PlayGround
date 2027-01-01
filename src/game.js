@@ -1259,5 +1259,268 @@ function updateBotBars() {
   }
 }
 
+/* ================== boucle de partie ================== */
+function resetMatchState() {
+  for (const l of G.loots) disposeLoot(l);
+  G.loots.length = 0;
+  for (const b of G.builds) if (b.group) scene.remove(b.group);
+  G.builds.length = 0;
+  for (const bot of G.bots) {
+    if (bot.barEl) bot.barEl.remove();
+    if (bot.group) scene.remove(bot.group);
+  }
+  G.bots.length = 0;
+  G.tracers.length = 0;
+  G.particles.length = 0;
+  G.projectiles.length = 0;
+  G.blasts.length = 0;
 
+  const p = G.player;
+  Object.assign(p, {
+    pos: new THREE.Vector3(0, 0, 14), vel: new THREE.Vector3(), vy: 0, grounded: true,
+    hp: 100, shield: 60, mats: 180, alive: true, cooldown: 0, recoil: 0,
+    kills: 0, damageDealt: 0, buildMode: false, buildType: 'wall', buildRot: 0,
+    buildCooldown: 0, stormAcc: 0, weapon: 'assault', animT: 0, speedBob: 0
+  });
+  p.weapons = { assault: { rarity: 0 }, shotgun: { rarity: 0 }, carbine: { rarity: 0 }, repulsor: { rarity: 0 } };
+  G.time = 0; G.tick = 0; G.shake = 0; G.paused = false;
+  G.yaw = 0; G.pitch = -0.12;
+  G.input.fire = false; G.input.aim = false; G.input.jumpQueued = false; G.input.fireTouch = false;
+  G.keys.forward = G.keys.back = G.keys.left = G.keys.right = G.keys.sprint = false;
+}
+
+function startGame() {
+  Sfx.init(); Sfx.resume();
+  resetMatchState();
+  G.state = 'playing';
+  ui.lobby.classList.add('hidden'); ui.end.classList.add('hidden'); ui.pause.classList.add('hidden'); ui.hud.classList.remove('hidden');
+  podium.visible = false;
+  rebuildPlayerModel();
+  playerModel.position.copy(G.player.pos);
+  playerModel.rotation.set(0, G.yaw + Math.PI, 0);
+  G.zone = { phase: 0, phaseT: 0, wait: ZONE_WAIT[0], shrinking: false, r: ZONE_RADII[0], targetR: ZONE_RADII[0], cx: 0, cz: 0, targetCx: 0, targetCz: 0, damage: ZONE_DMG[0] };
+  spawnBots();
+  spawnInitialLoot();
+  updateHudFromState();
+  showToast('LA TEMPÊTE ARRIVE · <em>20 combattants</em>', true);
+
+  if (!isTouchDevice()) {
+    try { canvas.requestPointerLock(); } catch (e) {}
+  }
+}
+
+function endGame(victory, reason) {
+  if (G.state !== 'playing') return;
+  G.state = 'ended'; G.paused = false;
+  document.exitPointerLock && document.exitPointerLock();
+  G.input.fire = false;
+  const p = G.player;
+  const place = victory ? 1 : Math.max(2, 1 + aliveCount());
+  ui.hud.classList.remove('hidden');
+  ui.end.classList.remove('hidden'); ui.pause.classList.add('hidden');
+  ui.endKicker.textContent = victory ? 'VICTOIRE ROYALE' : 'PARTIE TERMINÉE';
+  ui.endTitle.innerHTML = victory ? 'DERNIER<br><span>DEBOUT.</span>' : 'TU ES<br><span>ÉLIMINÉ.</span>';
+  ui.endSub.textContent = victory ? "La tempête s'est tue. Personne ne t'a résisté." : (reason === 'storm' ? 'La tempête t’a emporté.' : `${reason || 'Un adversaire'} t’a éliminé.`);
+  ui.endPlace.textContent = '#' + place;
+  ui.endKills.textContent = p.kills;
+  ui.dmg.textContent = Math.round(p.damageDealt || 0);
+  ui.endMats.textContent = Math.floor(p.mats);
+  victory ? Sfx.victory() : Sfx.defeat();
+}
+
+function goLobby() {
+  G.state = 'lobby'; G.paused = false;
+  document.exitPointerLock && document.exitPointerLock();
+  ui.end.classList.add('hidden'); ui.pause.classList.add('hidden'); ui.hud.classList.add('hidden'); ui.lobby.classList.remove('hidden');
+  resetMatchState();
+  for (const bot of G.bots) if (bot.group) scene.remove(bot.group);
+  G.bots.length = 0;
+  for (const b of G.builds) if (b.group) scene.remove(b.group);
+  G.builds.length = 0;
+  for (const l of G.loots) disposeLoot(l);
+  G.loots.length = 0;
+  rebuildPlayerModel(); placeModelForLobby();
+}
+
+function togglePause(force) {
+  if (G.state !== 'playing') return;
+  G.paused = force !== undefined ? !!force : !G.paused;
+  ui.pause.classList.toggle('hidden', !G.paused);
+  if (G.paused) document.exitPointerLock && document.exitPointerLock();
+  else if (!isTouchDevice()) { try { canvas.requestPointerLock(); } catch (e) {} }
+}
+
+function isTouchDevice() { return matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0; }
+
+function updatePlayer(dt) {
+  const p = G.player;
+  if (!p.alive || G.paused) return;
+  p.cooldown = Math.max(0, p.cooldown - dt); p.buildCooldown = Math.max(0, p.buildCooldown - dt);
+  let fx = 0, fz = 0;
+  if (G.keys.forward) fx -= Math.sin(G.yaw);
+  if (G.keys.back) fx += Math.sin(G.yaw);
+  if (G.keys.left) fz -= Math.cos(G.yaw);
+  if (G.keys.right) fz += Math.cos(G.yaw);
+  if (G.touch.joy) { fx += G.touch.x * -Math.sin(G.yaw) - G.touch.y * -Math.cos(G.yaw); fz += G.touch.x * -Math.cos(G.yaw) - G.touch.y * Math.sin(G.yaw); }
+  const mag = Math.hypot(fx, fz);
+  if (mag > 0.05) { fx /= mag; fz /= mag; }
+  const speed = (G.keys.sprint ? 8.2 : 5.8) * (p.buildMode ? 0.72 : 1);
+  p.vel.x += (fx * speed - p.vel.x) * Math.min(1, dt * 12);
+  p.vel.z += (fz * speed - p.vel.z) * Math.min(1, dt * 12);
+  if (mag < 0.05) p.vel.multiplyScalar(Math.max(0, 1 - dt * 10));
+
+  if (G.input.jumpQueued && p.grounded) { p.vy = 8.4; p.grounded = false; Sfx.jump(); }
+  G.input.jumpQueued = false;
+  p.vy -= 20 * dt; p.pos.y += p.vy * dt;
+  if (p.pos.y <= 0) { p.pos.y = 0; p.vy = 0; p.grounded = true; }
+
+  let nx = clamp(p.pos.x + p.vel.x * dt, -130, 130);
+  let nz = clamp(p.pos.z + p.vel.z * dt, -130, 130);
+  const rr = resolveHorizontal(nx, nz, p.radius, p.pos.y);
+  p.pos.x = rr[0]; p.pos.z = rr[1];
+
+  p.animT += dt * (4.2 + Math.hypot(p.vel.x, p.vel.z) * 0.9);
+  p.speedBob += (Math.min(1, Math.hypot(p.vel.x, p.vel.z) / 5) - p.speedBob) * Math.min(1, dt * 8);
+  playerModel.position.set(p.pos.x, p.pos.y + Math.abs(Math.sin(p.animT)) * 0.025 * p.speedBob, p.pos.z);
+  playerModel.rotation.set(0, G.yaw + Math.PI, 0);
+  animateCharacter(playerModel, p.animT, p.speedBob, p.vy);
+
+  if (G.input.fire || G.input.fireTouch) fireWeapon();
+}
+
+function updateCamera(dt) {
+  const p = G.player;
+  const dist = 5.7 - G.aimZoom * 1.7;
+  const yaw = G.yaw;
+  const target = p.pos.clone().add(new THREE.Vector3(0, 2.05 + G.pitch * 0.28, 0));
+  const back = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw));
+  const desired = target.clone().add(back.multiplyScalar(dist));
+  desired.y += 1.15 + G.pitch * 2.0;
+  camera.position.lerp(desired, 1 - Math.exp(-12 * dt));
+  camera.lookAt(target.x - Math.sin(yaw) * 7, target.y + G.pitch * 3.5, target.z - Math.cos(yaw) * 7);
+  G.aimZoom += ((G.input.aim ? 1 : 0) - G.aimZoom) * Math.min(1, dt * 9);
+  camera.fov += ((G.input.aim ? 58 : 72) - camera.fov) * Math.min(1, dt * 9); camera.updateProjectionMatrix();
+}
+
+function updateMinimap() {
+  const c = ui.minimap, ctx = minimapCtx, w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h); ctx.fillStyle = '#101c18'; ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = 'rgba(213,250,79,.18)'; ctx.lineWidth = 1;
+  for (let i = 0; i <= 8; i++) { const v = i * w / 8; ctx.beginPath(); ctx.moveTo(v, 0); ctx.lineTo(v, h); ctx.moveTo(0, v); ctx.lineTo(w, v); ctx.stroke(); }
+  if (G.zone) {
+    ctx.strokeStyle = '#d5fa4f'; ctx.lineWidth = 5; ctx.beginPath(); ctx.arc(w/2 + G.zone.cx/w*12, h/2 + G.zone.cz/w*12, G.zone.r/w*12, 0, TAU); ctx.stroke();
+  }
+  ctx.fillStyle = '#ffdf68';
+  ctx.beginPath(); ctx.arc(w/2 + G.player.pos.x/w*12, h/2 + G.player.pos.z/w*12, 7, 0, TAU); ctx.fill();
+}
+
+let lastT = performance.now();
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.033, Math.max(0.001, (now - lastT) / 1000)); lastT = now;
+  G.time += dt;
+
+  if (G.state === 'lobby') {
+    G.previewAngle += dt * 0.32;
+    if (playerModel) placeModelForLobby();
+  }
+  if (G.state === 'playing') {
+    if (!G.paused) {
+      G.tick++;
+      updatePlayer(dt); updateEffects(dt); updateProjectiles(dt); updateLoot(dt); updateZone(dt);
+      updateBots(dt); updateGhost(); updateBotBars(); updateHudFromState(); updateMinimap();
+      updatePlayerBars();
+    }
+  }
+  updateCamera(dt);
+  renderer.render(scene, camera);
+}
+function updatePlayerBars() { updateHudVitals(); }
+
+/* ================== entrées ================== */
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (k === 'escape') { if (G.state === 'playing') togglePause(); return; }
+  if (k === 'b') toggleBuildMode();
+  if (k === 'r') rotateBuild();
+  if (k === 'f') manualPickup();
+  if (k === 'm') Sfx.setMuted(!G.muted);
+  if (k === 'w' || k === 'z') G.keys.forward = true;
+  if (k === 's') G.keys.back = true;
+  if (k === 'a' || k === 'q') G.keys.left = true;
+  if (k === 'd') G.keys.right = true;
+  if (k === 'shift') G.keys.sprint = true;
+  if (e.code === 'Space') { e.preventDefault(); G.input.jumpQueued = true; }
+  if (k >= '1' && k <= '4') {
+    if (G.player.buildMode) selectBuildType(['wall','ramp','floor','roof'][+k-1]);
+    else selectWeapon(WEAPON_IDS[+k-1]);
+  }
+});
+window.addEventListener('keyup', (e) => {
+  const k = e.key.toLowerCase();
+  if (k === 'w' || k === 'z') G.keys.forward = false;
+  if (k === 's') G.keys.back = false;
+  if (k === 'a' || k === 'q') G.keys.left = false;
+  if (k === 'd') G.keys.right = false;
+  if (k === 'shift') G.keys.sprint = false;
+});
+canvas.addEventListener('mousedown', (e) => {
+  Sfx.init();
+  if (G.state !== 'playing' || G.paused) return;
+  if (e.button === 0) G.player.buildMode ? placeBuild() : (G.input.fire = true);
+  if (e.button === 2) G.input.aim = true;
+});
+window.addEventListener('mouseup', (e) => { if (e.button === 0) G.input.fire = false; if (e.button === 2) G.input.aim = false; });
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+window.addEventListener('mousemove', (e) => {
+  if (G.state !== 'playing' || G.paused || (!G.pointerLocked && !isTouchDevice())) return;
+  G.yaw -= e.movementX * 0.0022;
+  G.pitch = clamp(G.pitch - e.movementY * 0.0018, -1.25, 0.72);
+});
+document.addEventListener('pointerlockchange', () => {
+  G.pointerLocked = document.pointerLockElement === canvas;
+  if (!G.pointerLocked && G.state === 'playing' && !isTouchDevice() && !G.paused) togglePause(true);
+});
+
+ui.mFireBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); if (G.player.buildMode) placeBuild(); else G.input.fireTouch = true; });
+ui.mFireBtn.addEventListener('pointerup', () => G.input.fireTouch = false); ui.mFireBtn.addEventListener('pointercancel', () => G.input.fireTouch = false);
+ui.mJumpBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); G.input.jumpQueued = true; });
+ui.mBuildBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); toggleBuildMode(); });
+ui.mRotateBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); rotateBuild(); });
+
+let joyPointer = null;
+ui.joy.addEventListener('pointerdown', (e) => { e.preventDefault(); joyPointer = e.pointerId; G.touch.joy = true; ui.joy.setPointerCapture(e.pointerId); });
+ui.joy.addEventListener('pointermove', (e) => {
+  if (e.pointerId !== joyPointer) return;
+  const r = ui.joy.getBoundingClientRect(), cx = r.left + r.width/2, cy = r.top + r.height/2;
+  let dx = e.clientX-cx, dy = e.clientY-cy, d = Math.hypot(dx,dy), max = r.width*0.34;
+  if (d > max) { dx = dx/d*max; dy = dy/d*max; }
+  G.touch.x = dx/max; G.touch.y = dy/max;
+  ui.joyKnob.style.transform = `translate(${dx}px,${dy}px)`;
+});
+function endJoy(e) { if (e.pointerId === joyPointer) { joyPointer = null; G.touch.joy = false; G.touch.x = G.touch.y = 0; ui.joyKnob.style.transform = 'translate(0,0)'; } }
+ui.joy.addEventListener('pointerup', endJoy); ui.joy.addEventListener('pointercancel', endJoy);
+
+canvas.addEventListener('touchstart', (e) => { for (const t of e.changedTouches) if (t.clientX > window.innerWidth * 0.55) { G.touch.lookId = t.identifier; G.touch.lastX = t.clientX; G.touch.lastY = t.clientY; } }, { passive: true });
+canvas.addEventListener('touchmove', (e) => { for (const t of e.changedTouches) if (t.identifier === G.touch.lookId) { G.yaw -= (t.clientX-G.touch.lastX)*0.004; G.pitch = clamp(G.pitch-(t.clientY-G.touch.lastY)*0.003,-1.25,.72); G.touch.lastX=t.clientX; G.touch.lastY=t.clientY; } }, { passive: true });
+
+/* ================== boutons ================== */
+$('#startBtn').addEventListener('click', startGame);
+$('#againBtn').addEventListener('click', startGame);
+$('#lobbyBtn').addEventListener('click', goLobby);
+$('#quitBtn').addEventListener('click', goLobby);
+ui.pauseBtn.addEventListener('click', () => togglePause(false));
+ui.muteBtn.addEventListener('click', () => Sfx.setMuted(!G.muted));
+$$('.skin-card').forEach((b) => b.addEventListener('click', () => setSkin(b.dataset.skin)));
+$$('#qualitySeg button').forEach((b) => b.addEventListener('click', () => setQuality(b.dataset.q, false)));
+$$('.wslot[data-weapon]').forEach((b) => b.addEventListener('click', () => selectWeapon(b.dataset.weapon)));
+$$('.build-slot').forEach((b) => b.addEventListener('click', () => selectBuildType(b.dataset.build)));
+$('#buildBtn').addEventListener('click', () => toggleBuildMode());
+
+/* ================== initialisation ================== */
+try { const saved = localStorage.getItem('lastdrop_skin'); if (SKINS[saved]) G.skin = saved; } catch (e) {}
+try { const savedQ = localStorage.getItem('lastdrop_quality'); if (RES_LIMITS[savedQ]) G.quality = savedQ; } catch (e) {}
+setQuality(G.quality, true); rebuildPlayerModel(); setSkin(G.skin); placeModelForLobby();
+applySize(); Sfx.setMuted(false);
+requestAnimationFrame(animate);
 
